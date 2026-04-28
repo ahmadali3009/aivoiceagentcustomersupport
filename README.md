@@ -61,6 +61,46 @@ Copy `.env.example` to `.env` and fill in every value. The table below explains 
 
 ---
 
+## RAG setup (Pinecone)
+
+The agent uses Pinecone for vector search and Cohere for multilingual reranking. Both are fully managed cloud services — no Docker required.
+
+### One-time setup
+
+- [ ] Sign up at [app.pinecone.io](https://app.pinecone.io) and create a new project. Copy the API key into `PINECONE_API_KEY` in `.env`.
+- [ ] Pick a cloud and region close to your VPS (e.g. `aws` / `us-east-1`) and set `PINECONE_CLOUD` and `PINECONE_REGION` in `.env`.
+- [ ] Sign up at [dashboard.cohere.com](https://dashboard.cohere.com) and copy the API key into `COHERE_API_KEY` in `.env`.
+- [ ] Drop your knowledge documents (PDF, DOCX, MD, TXT) into the `data/` folder.
+
+### Build the knowledge base
+
+```bash
+python -m rag.ingest
+```
+
+This will:
+1. Create two Pinecone indexes (dense + sparse) if they don't exist
+2. Load all documents from `data/`
+3. Chunk them semantically
+4. Embed each chunk with OpenAI (dense) and SPLADE++ (sparse, runs locally)
+5. Upsert into both indexes
+
+The script is idempotent — re-running it overwrites existing chunks with the same ID, so updating documents and re-running is safe. To fully replace the knowledge base, delete both indexes in the Pinecone dashboard first, then re-run.
+
+### Updating the knowledge base
+
+1. Add, remove, or edit files in `data/`
+2. Re-run `python -m rag.ingest`
+
+### Production cost monitoring
+
+Watch these three metrics:
+- **Cohere rerank usage** ([dashboard.cohere.com](https://dashboard.cohere.com)) — biggest variable cost per call
+- **OpenAI embedding token spend** — only billed at ingest time, not per call
+- **Pinecone read units per query** — visible in the Pinecone dashboard under your index
+
+---
+
 ## Local testing
 
 These steps run the agent on your own machine. You will need Python 3.11 or newer.
@@ -96,6 +136,16 @@ cp .env.example .env
 ```
 Open `.env` in any text editor and fill in every value from the table above.
 
+**3.5. Drop your knowledge documents into `data/`**
+
+Copy any PDFs, DOCX, Markdown, or plain-text files you want the agent to know about into the `data/` folder. The folder is gitignored so documents are never committed.
+
+**3.6. Build the knowledge base (one-time, or whenever docs change)**
+```bash
+python -m rag.ingest
+```
+Wait for the completion banner before starting the agent. This only needs to be re-run when you add or update documents.
+
 **4. Start the agent in development mode**
 ```bash
 python agent.py dev
@@ -105,6 +155,61 @@ The `dev` command connects to your LiveKit Cloud project and prints log output t
 **5. Place a test call**
 
 Run `python agent.py dev`, wait for the `registered worker` log line, then call your LiveKit phone number from any phone. The agent should answer, greet you in English and Arabic, and the conversation will appear in your terminal logs. After you hang up, check your Airtable `call_logs` table for the logged row.
+
+---
+
+## Local testing without a phone call (with RAG document upload)
+
+The Streamlit UI lets you:
+1. Upload knowledge documents (PDF, DOCX, MD, TXT)
+2. Watch them get chunked, embedded, and pushed to Pinecone in real time
+3. Then talk to the agent through your laptop mic — no phone call required
+4. See the live transcript of every turn as it happens
+
+### Run it
+
+Two terminals:
+
+Terminal 1 — start the agent:
+```bash
+python agent.py dev
+```
+
+Terminal 2 — start the UI:
+```bash
+streamlit run local_test.py
+```
+
+Then open [http://localhost:8501](http://localhost:8501).
+
+Or on Windows, double-click `run_local_test.bat` — it opens both terminals for you.
+
+### Workflow
+
+1. **Upload documents** in Section 1. Drag and drop or click to browse. Multiple files at once is fine.
+2. Click **Process documents**. A progress bar shows each stage: loading → chunking → embedding (dense + sparse) → upserting to Pinecone. Typical time: ~15 seconds for a 20-page PDF.
+3. Once you see "✅ Knowledge base ready", the **Start call** button in Section 2 becomes active.
+4. Click **Start call**, allow mic access, and start talking. Watch the transcript in Section 3 update live.
+
+### Re-ingesting
+
+- Re-uploading the same filename overwrites existing chunks (deterministic chunk IDs). Safe to do anytime.
+- Tick **Replace existing knowledge base** if you want to wipe Pinecone and rebuild from scratch — useful when you've removed documents.
+- Use **Clear data folder** to delete local copies in `data/` (does NOT touch Pinecone).
+
+### Costs of local testing
+
+Per call you pay:
+- OpenAI LLM (`gpt-4o-mini`): ~$0.001/minute
+- OpenAI TTS: ~$0.015/minute
+- Deepgram STT: ~$0.005/minute
+- Cohere reranker: ~$0.001 per RAG search
+- Pinecone reads: negligible on serverless
+
+Per ingestion you pay:
+- OpenAI `text-embedding-3-large`: ~$0.13 per million tokens (one-time per chunk batch)
+
+Total: well under $0.10 per local test session. No telephony cost.
 
 ---
 

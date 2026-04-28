@@ -50,6 +50,7 @@ from livekit.plugins import elevenlabs        # text-to-speech
 from livekit.plugins import noise_cancellation  # removes background noise before STT
 from livekit.plugins import openai as lk_openai # LLM reasoning (aliased to avoid shadowing stdlib)
 from livekit.plugins import silero            # voice activity detection (knows when caller stops speaking)
+from rag.tool import search_knowledge_base    # hybrid RAG tool exposed to the LLM
 
 # ---------------------------------------------------------------------------
 # Bootstrap: load .env file first so every os.getenv() call below works
@@ -166,6 +167,15 @@ connect them to the front desk.
 SILENCE HANDLING
 If the caller has not spoken for a few seconds, gently check in — "Are you still there?"
 in whatever language they were using. Do not repeat more than once before ending gracefully.
+
+KNOWLEDGE BASE TOOL
+You have access to a search_knowledge_base tool that can look up specific information
+about BioHealth — services, projects, partnerships, healthcare technologies, Vision 2030
+work. Use it whenever a caller asks a factual question you don't immediately know the
+answer to. Pass the caller's actual question to the tool in their original language. Do
+not announce that you are searching — just use the tool, then answer naturally based on
+what it returns. If the tool returns nothing useful, say honestly that you don't have
+that information and offer to take a message.
 """
 
 # ---------------------------------------------------------------------------
@@ -179,7 +189,8 @@ class VoiceAgent(Agent):
     def __init__(self) -> None:
         # Pass our instructions to the parent Agent so every session starts
         # with the correct personality and language rules already active.
-        super().__init__(instructions=SYSTEM_INSTRUCTIONS)
+        # tools= exposes search_knowledge_base to the LLM for every session.
+        super().__init__(instructions=SYSTEM_INSTRUCTIONS, tools=[search_knowledge_base])
 
 
 # ---------------------------------------------------------------------------
@@ -260,8 +271,8 @@ async def log_to_airtable(
             "caller_number": caller_number,
             "duration_seconds": duration_seconds,
             "transcript": transcript,
-            # ISO 8601 UTC timestamp — Airtable stores it as a Date field.
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            # Airtable date field (no time) only accepts YYYY-MM-DD format.
+            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         }
     }
 
@@ -522,7 +533,102 @@ async def entrypoint(ctx: JobContext) -> None:
     logger.info("Caller joined | identity=%s | kind=%s", participant.identity, participant.kind)
 
     # ------------------------------------------------------------------
-    # 10. Start the agent session
+    # 10. Live transcript data-channel publishers
+    # These handlers publish each completed turn to the LiveKit room's data
+    # channel on the topic "transcript" so that local_test.py (Streamlit)
+    # can subscribe and display the conversation in real time.
+    # They have zero effect on real phone calls — Twilio doesn't subscribe
+    # to LiveKit data channels, so it's safe and free to leave these on in
+    # production.
+    # ------------------------------------------------------------------
+
+    import json as _json
+
+    def _pub_debug(payload: dict) -> None:
+        """Schedule an async publish_data call on the running event loop."""
+        async def _send():
+            try:
+                await ctx.room.local_participant.publish_data(
+                    _json.dumps(payload).encode("utf-8"),
+                    reliable=True,
+                    topic="debug",
+                )
+            except Exception as exc:
+                logger.debug("Failed to publish debug event: %s", exc)
+        asyncio.ensure_future(_send())
+
+    @session.on("user_state_changed")
+    def _on_user_state(ev) -> None:
+        state = str(getattr(ev, "new_state", "")).split(".")[-1].lower()
+        if state == "speaking":
+            _pub_debug({"node": "speech_start", "label": "🎤 VAD: user speaking"})
+        elif state in ("listening", "away"):
+            _pub_debug({"node": "speech_end", "label": "✂️ VAD: user stopped → STT processing"})
+
+    @session.on("agent_state_changed")
+    def _on_agent_state(ev) -> None:
+        raw   = getattr(ev, "new_state", getattr(ev, "state", "unknown"))
+        state = str(raw).split(".")[-1].lower()   # "listening" | "thinking" | "speaking"
+        icons = {"listening": "👂", "thinking": "🧠", "speaking": "🔊"}
+        descs = {
+            "listening": "Agent listening",
+            "thinking":  "LLM processing…",
+            "speaking":  "TTS playing response",
+        }
+        _pub_debug({
+            "node":  "agent_state",
+            "state": state,
+            "label": f"{icons.get(state, '•')} {descs.get(state, state)}",
+        })
+
+    @session.on("user_input_transcribed")
+    def _on_user_transcript(ev) -> None:
+        transcript = getattr(ev, "transcript", "")
+        is_final   = getattr(ev, "is_final", False)
+        # Always push interim to debug channel so the UI shows typing-style feedback.
+        _pub_debug({
+            "node":     "stt",
+            "is_final": is_final,
+            "label":    f"{'✅ STT final' if is_final else '⌛ STT interim'}: {transcript[:80]}",
+        })
+        if not is_final:
+            return
+        # Publish finalised transcript to the transcript channel for the chat view.
+        async def _send_user_turn():
+            try:
+                await ctx.room.local_participant.publish_data(
+                    _json.dumps({"role": "user", "text": transcript}).encode("utf-8"),
+                    reliable=True,
+                    topic="transcript",
+                )
+            except Exception as exc:
+                logger.debug("Failed to publish user transcript: %s", exc)
+        asyncio.ensure_future(_send_user_turn())
+
+    @session.on("conversation_item_added")
+    def _on_conversation_item(ev) -> None:
+        # Fires when the agent finishes a turn. We only publish assistant
+        # turns — user turns are already covered by _on_user_transcript.
+        item = getattr(ev, "item", None)
+        if not item or getattr(item, "role", None) != "assistant":
+            return
+        text = (getattr(item, "text_content", None) or "").strip()
+        if not text:
+            return
+        _pub_debug({"node": "llm_done", "label": f"💬 LLM reply ready ({len(text)} chars)"})
+        async def _send_agent_turn():
+            try:
+                await ctx.room.local_participant.publish_data(
+                    _json.dumps({"role": "assistant", "text": text}).encode("utf-8"),
+                    reliable=True,
+                    topic="transcript",
+                )
+            except Exception as exc:
+                logger.debug("Failed to publish agent transcript: %s", exc)
+        asyncio.ensure_future(_send_agent_turn())
+
+    # ------------------------------------------------------------------
+    # 11. Start the agent session
     # session.start() attaches the pipeline to the room and begins the
     # STT → LLM → TTS loop.
     #
@@ -542,7 +648,7 @@ async def entrypoint(ctx: JobContext) -> None:
     )
 
     # ------------------------------------------------------------------
-    # 11. Opening greeting
+    # 12. Opening greeting
     # generate_reply() injects an instruction directly into the LLM for
     # this one turn — it is NOT stored in the conversation history.
     # We greet in both English and Arabic in a single short sentence so

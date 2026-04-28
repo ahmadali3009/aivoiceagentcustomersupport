@@ -1,0 +1,9 @@
+[server]
+# Disable Streamlit's file watcher.
+# Without this, Streamlit inspects every imported module (including
+# the 'transformers' package pulled in by fastembed) and logs hundreds
+# of "ModuleNotFoundError: No module named 'torch'" warnings — because
+# many transformers submodules need PyTorch which we don't use or need.
+# Disabling the watcher silences all of that. To pick up changes to
+# local_test.py, just press Ctrl+C and re-run `streamlit run local_test.py`.
+fileWatcherType = "none"
