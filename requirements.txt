@@ -1,5 +1,7 @@
 livekit-agents[deepgram,openai,elevenlabs,silero,turn-detector]>=1.0
 livekit-plugins-noise-cancellation>=0.2
+livekit-plugins-cartesia>=0.4
+livekit-plugins-turn-detector>=0.5
 python-dotenv>=1.0
 aiohttp>=3.9
 

@@ -42,6 +42,11 @@ def get_recent_rag_timings() -> list:
     return items
 
 
+def prewarm_retriever() -> None:
+    """Force-initialize the HybridRetriever singleton during worker prewarm."""
+    _get_retriever()
+
+
 def _get_retriever() -> HybridRetriever:
     global _retriever
     if _retriever is None:

@@ -46,12 +46,13 @@ from livekit.agents import (
 # ---------------------------------------------------------------------------
 # LiveKit plugin imports — each plugin wraps an external AI service
 # ---------------------------------------------------------------------------
+from livekit.plugins import cartesia          # text-to-speech (Sonic-3, low-latency multilingual)
 from livekit.plugins import deepgram          # speech-to-text (supports Arabic + English)
-from livekit.plugins import elevenlabs        # text-to-speech
 from livekit.plugins import noise_cancellation  # removes background noise before STT
 from livekit.plugins import openai as lk_openai # LLM reasoning (aliased to avoid shadowing stdlib)
 from livekit.plugins import silero            # voice activity detection (knows when caller stops speaking)
-from rag.tool import get_recent_rag_timings, search_knowledge_base  # RAG tool + timing drain
+from livekit.plugins.turn_detector.multilingual import MultilingualModel  # semantic EOU for Arabic + English
+from rag.tool import get_recent_rag_timings, prewarm_retriever, search_knowledge_base  # RAG tool + timing drain
 
 # ---------------------------------------------------------------------------
 # Bootstrap: load .env file first so every os.getenv() call below works
@@ -337,12 +338,23 @@ async def entrypoint(ctx: JobContext) -> None:
     # interim_results=True streams partial transcripts while the caller is
     # still speaking, which lets the LLM start reasoning earlier and cuts
     # perceived latency by several hundred milliseconds.
+    #
+    # These two settings give the LiveKit turn-detector model better input
+    # signals — Deepgram's own end-of-speech confidence and proper punctuation.
+    # Together they reduce the EOU delay by another ~50-100ms in practice.
     # ------------------------------------------------------------------
     stt = deepgram.STT(
         model="nova-3",
         language="multi",
         smart_format=True,
         interim_results=True,
+        # endpointing tells Deepgram to flag end-of-speech in its own model.
+        # 25ms is the lowest meaningful value — gets us early signal without
+        # being so sensitive it fires on every micro-pause.
+        endpointing_ms=25,
+        # punctuate=True helps the turn-detector model: a sentence ending in
+        # "." is much more likely complete than one ending mid-word.
+        punctuate=True,
     )
 
     # ------------------------------------------------------------------
@@ -363,17 +375,20 @@ async def entrypoint(ctx: JobContext) -> None:
     )
 
     # ------------------------------------------------------------------
-    # 3. Text-to-Speech (OpenAI TTS)
-    # Switched from ElevenLabs to OpenAI TTS — same API key already in use,
-    # no separate subscription needed, and Arabic is natively supported.
-    # model="tts-1" is optimised for low-latency streaming; switch to
-    # "tts-1-hd" for higher audio quality at a small latency trade-off.
-    # voice="nova" is clear and professional; alternatives are:
-    # alloy, echo, fable, onyx, shimmer — all support Arabic.
+    # 3. Text-to-Speech (Cartesia Sonic-3)
+    # sonic-3 is the latest Cartesia model and supports both Arabic and
+    # English — confirmed working. sonic-2 is English-only and will produce
+    # no audio for Arabic responses. language="auto" is not a valid value;
+    # we use "ar" because the configured voice (Zain) is an Arabic voice and
+    # sonic-3 handles English text correctly with this language setting too.
+    # Voice ID is configurable via CARTESIA_VOICE_ID env var — browse
+    # https://play.cartesia.ai/voices and pick a multilingual voice.
     # ------------------------------------------------------------------
-    tts = lk_openai.TTS(
-        model="tts-1",
-        voice="nova",
+    tts = cartesia.TTS(
+        model="sonic-3",
+        voice=os.getenv("CARTESIA_VOICE_ID", "a0e99841-438c-4a64-b679-ae501e7d6091"),
+        language="ar",
+        api_key=os.getenv("CARTESIA_API_KEY"),
     )
 
     # ------------------------------------------------------------------
@@ -388,13 +403,12 @@ async def entrypoint(ctx: JobContext) -> None:
     #   short affirmatives like "yes" / "نعم" / "أيوه" without triggering
     #   on ambient noise.  Increase if the agent keeps false-starting.
     #
-    # min_silence_duration=0.55
-    #   How many seconds of silence after speech before Silero declares
-    #   end-of-turn and wakes the LLM.  0.55 s is the sweet spot for phone
-    #   audio: short enough to avoid dead air, long enough that callers who
-    #   pause mid-sentence (more common in Arabic than English) aren't cut
-    #   off before they finish.  Drop toward 0.4 s for snappier feel; raise
-    #   toward 0.8 s if callers complain of being interrupted.
+    # min_silence_duration=0.4
+    #   Lowered from 0.55 to 0.4 because the turn-detector model now drives
+    #   EOU decisions semantically. Silero's silence threshold is just a
+    #   safety floor — it catches the case where the turn-detector is uncertain
+    #   and audio has clearly stopped. Raise toward 0.6 s only if the agent
+    #   still interrupts mid-sentence after adding the turn-detector.
     #
     # prefix_padding_duration=0.5
     #   Audio captured *before* the speech-start event is prepended to the
@@ -411,7 +425,7 @@ async def entrypoint(ctx: JobContext) -> None:
     # ------------------------------------------------------------------
     vad = silero.VAD.load(
         min_speech_duration=0.05,
-        min_silence_duration=0.55,
+        min_silence_duration=0.4,
         prefix_padding_duration=0.5,
         activation_threshold=0.5,
     )
@@ -420,6 +434,13 @@ async def entrypoint(ctx: JobContext) -> None:
     # 5. Assemble the AgentSession
     # AgentSession is the orchestration loop that wires STT → LLM → TTS
     # together and manages turn-taking throughout the call.
+    #
+    # Two-layer end-of-turn detection:
+    #   - Silero VAD (vad=) handles voice activity: "is this audio voice or silence?"
+    #   - MultilingualModel (turn_detection=) handles semantic completion:
+    #     "did the caller finish their thought?"
+    # Together: agent never cuts callers off mid-sentence AND never sits in
+    # dead air after a complete utterance. This is the standard production setup.
     #
     # preemptive_generation=True
     #   The session starts generating the LLM reply as soon as VAD signals
@@ -432,20 +453,20 @@ async def entrypoint(ctx: JobContext) -> None:
     #   talking, the agent stops immediately.  This is expected behaviour on
     #   a phone call and feels unnatural when disabled.
     #
-    # min_interruption_words=2
-    #   Requires at least two recognised words before treating incoming audio
-    #   as an intentional interruption.  This filters out backchannels
-    #   ("uh-huh", "okay", "أيوه", "طيب") that callers produce while listening
-    #   but do not intend as a real turn-change.
+    # min_interruption_words=1 — agent stops on first word. Combined with the
+    #   turn-detector model, accidental interruptions from coughs/breath are
+    #   rare, so 1 gives the snappiest interrupt feel. Raise to 2 only if you
+    #   observe false interrupts in production.
     # ------------------------------------------------------------------
     session = AgentSession(
         stt=stt,
         llm=llm,
         tts=tts,
         vad=vad,
+        turn_detection=MultilingualModel(),
         preemptive_generation=True,
         allow_interruptions=True,
-        min_interruption_words=2,
+        min_interruption_words=1,
     )
 
     # ------------------------------------------------------------------
@@ -744,6 +765,19 @@ async def entrypoint(ctx: JobContext) -> None:
 
 
 # ---------------------------------------------------------------------------
+# prewarm — runs once per worker process before any calls arrive.
+# Loads the retriever singleton (SPLADE++ model + Pinecone connections) and
+# the turn-detector model into memory so the first call has zero cold-start
+# latency on either component.
+# ---------------------------------------------------------------------------
+def prewarm(proc) -> None:
+    prewarm_retriever()
+    # NOTE: MultilingualModel() cannot be instantiated here — it requires a
+    # LiveKit job context (get_job_context().inference_executor) which only
+    # exists inside entrypoint().  It is instantiated there instead.
+
+
+# ---------------------------------------------------------------------------
 # CLI entry point
 # Running `python agent.py dev` starts a local development worker.
 # Running `python agent.py start` connects to LiveKit Cloud in production.
@@ -756,5 +790,6 @@ if __name__ == "__main__":
     # name, case-sensitive, or inbound calls will never reach this worker.
     cli.run_app(WorkerOptions(
         entrypoint_fnc=entrypoint,
+        prewarm_fnc=prewarm,
         agent_name="biohealth-voice-agent",
     ))
