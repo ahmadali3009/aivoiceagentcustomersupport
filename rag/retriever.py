@@ -15,6 +15,8 @@ import asyncio
 import logging
 import os
 import time
+from contextlib import contextmanager
+from time import perf_counter
 from typing import Any
 
 import cohere
@@ -24,6 +26,17 @@ from langchain_openai import OpenAIEmbeddings
 from pinecone import Pinecone
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _timer(label: str, timings: dict):
+    """Records elapsed milliseconds for a code block into the given dict."""
+    start = perf_counter()
+    try:
+        yield
+    finally:
+        timings[label] = round((perf_counter() - start) * 1000, 1)
+
 
 # Standard RRF constant — empirically chosen to dampen the influence of very
 # high ranks. k=60 is the de-facto default across the research literature.
@@ -135,129 +148,146 @@ class HybridRetriever:
         Returns [] if anything fails — RAG must never crash the voice agent.
         If retrieval fails the agent answers from its own system-prompt knowledge.
         """
+        timings: dict = {}
         t_start = time.perf_counter()
         short_query = query[:80] + ("…" if len(query) > 80 else "")
+        num_fused = 0
+        num_after_rerank = 0
+        results: list[Document] = []
 
         try:
-            # ----------------------------------------------------------
-            # Step A — Dense embedding (OpenAI, one API call)
-            # ----------------------------------------------------------
-            dense_vec: list[float] = await self.dense_embedder.aembed_query(query)
+            with _timer("total", timings):
+                # ----------------------------------------------------------
+                # Step A — Dense embedding (OpenAI, one API call)
+                # ----------------------------------------------------------
+                with _timer("dense_embed", timings):
+                    dense_vec: list[float] = await self.dense_embedder.aembed_query(query)
 
-            # ----------------------------------------------------------
-            # Step B — Sparse embedding (SPLADE++, runs locally)
-            # SPLADE++ beats BM25 for exact-keyword and rare-term matching
-            # and runs entirely on-device — no additional API cost or latency
-            # from a remote call.
-            # ----------------------------------------------------------
-            sparse_vec: dict = self._sparse_to_pinecone(
-                self.sparse_embedder.embed([query])
-            )
+                # ----------------------------------------------------------
+                # Step B — Sparse embedding (SPLADE++, runs locally)
+                # SPLADE++ beats BM25 for exact-keyword and rare-term matching
+                # and runs entirely on-device — no additional API cost or latency
+                # from a remote call.
+                # ----------------------------------------------------------
+                with _timer("sparse_embed", timings):
+                    sparse_vec: dict = self._sparse_to_pinecone(
+                        self.sparse_embedder.embed([query])
+                    )
 
-            # ----------------------------------------------------------
-            # Step C — Parallel Pinecone queries
-            # Running dense and sparse queries concurrently cuts this step's
-            # latency roughly in half versus sequential execution.
-            # ----------------------------------------------------------
-            dense_resp, sparse_resp = await asyncio.gather(
-                asyncio.to_thread(
-                    self.dense_index.query,
-                    vector=dense_vec,
-                    top_k=self.top_k_retrieval,
-                    include_metadata=True,
-                ),
-                asyncio.to_thread(
-                    self.sparse_index.query,
-                    sparse_vector=sparse_vec,
-                    top_k=self.top_k_retrieval,
-                    include_metadata=True,
-                ),
-            )
+                # ----------------------------------------------------------
+                # Step C — Parallel Pinecone queries
+                # Running dense and sparse queries concurrently cuts this step's
+                # latency roughly in half versus sequential execution.
+                # ----------------------------------------------------------
+                with _timer("pinecone", timings):
+                    dense_resp, sparse_resp = await asyncio.gather(
+                        asyncio.to_thread(
+                            self.dense_index.query,
+                            vector=dense_vec,
+                            top_k=self.top_k_retrieval,
+                            include_metadata=True,
+                        ),
+                        asyncio.to_thread(
+                            self.sparse_index.query,
+                            sparse_vector=sparse_vec,
+                            top_k=self.top_k_retrieval,
+                            include_metadata=True,
+                        ),
+                    )
 
-            dense_matches: list[dict] = dense_resp.get("matches", [])
-            sparse_matches: list[dict] = sparse_resp.get("matches", [])
+                dense_matches: list[dict] = dense_resp.get("matches", [])
+                sparse_matches: list[dict] = sparse_resp.get("matches", [])
 
-            logger.info(
-                "Retrieval | query='%s' | dense=%d | sparse=%d",
-                short_query,
-                len(dense_matches),
-                len(sparse_matches),
-            )
-
-            # ----------------------------------------------------------
-            # Step D — Reciprocal Rank Fusion
-            # ----------------------------------------------------------
-            fused = self._apply_rrf(dense_matches, sparse_matches)
-            logger.info("After RRF fusion: %d candidate(s)", len(fused))
-
-            # ----------------------------------------------------------
-            # Step E — Skip rerank if not enough candidates
-            # ----------------------------------------------------------
-            if len(fused) < 2:
                 logger.info(
-                    "Fewer than 2 candidates after fusion — skipping rerank"
-                )
-                return [
-                    Document(
-                        page_content=c["metadata"].get("text", ""),
-                        metadata={**c["metadata"], "rerank_score": c["rrf_score"]},
-                    )
-                    for c in fused
-                ]
-
-            # ----------------------------------------------------------
-            # Step F — Cohere multilingual reranking
-            # rerank-multilingual-v3.0 handles Arabic and English in the
-            # same call with no language detection step required — it was
-            # trained on over 100 languages simultaneously.
-            # ----------------------------------------------------------
-            rerank_docs = [c["metadata"].get("text", "") for c in fused]
-            rerank_resp = await self.cohere_client.rerank(
-                model="rerank-multilingual-v3.0",
-                query=query,
-                documents=rerank_docs,
-                top_n=self.top_k_final,
-            )
-
-            # ----------------------------------------------------------
-            # Step G — Filter by minimum rerank score
-            # ----------------------------------------------------------
-            surviving = [
-                r for r in rerank_resp.results
-                if r.relevance_score >= self.min_score
-            ]
-
-            logger.info(
-                "After rerank + score filter (min=%.2f): %d result(s)",
-                self.min_score,
-                len(surviving),
-            )
-
-            # ----------------------------------------------------------
-            # Step H — Convert to LangChain Documents
-            # ----------------------------------------------------------
-            results: list[Document] = []
-            for r in surviving:
-                candidate = fused[r.index]
-                results.append(
-                    Document(
-                        page_content=candidate["metadata"].get("text", ""),
-                        metadata={
-                            **candidate["metadata"],
-                            "rerank_score": r.relevance_score,
-                        },
-                    )
+                    "Retrieval | query='%s' | dense=%d | sparse=%d",
+                    short_query,
+                    len(dense_matches),
+                    len(sparse_matches),
                 )
 
-            # ----------------------------------------------------------
-            # Step I — Return
-            # ----------------------------------------------------------
+                # ----------------------------------------------------------
+                # Step D — Reciprocal Rank Fusion
+                # ----------------------------------------------------------
+                with _timer("rrf", timings):
+                    fused = self._apply_rrf(dense_matches, sparse_matches)
+                num_fused = len(fused)
+                logger.info("After RRF fusion: %d candidate(s)", len(fused))
+
+                if len(fused) < 2:
+                    # ----------------------------------------------------------
+                    # Step E — Skip rerank if not enough candidates
+                    # ----------------------------------------------------------
+                    logger.info(
+                        "Fewer than 2 candidates after fusion — skipping rerank"
+                    )
+                    results = [
+                        Document(
+                            page_content=c["metadata"].get("text", ""),
+                            metadata={**c["metadata"], "rerank_score": c["rrf_score"]},
+                        )
+                        for c in fused
+                    ]
+                else:
+                    # ----------------------------------------------------------
+                    # Step F — Cohere multilingual reranking
+                    # rerank-multilingual-v3.0 handles Arabic and English in the
+                    # same call with no language detection step required — it was
+                    # trained on over 100 languages simultaneously.
+                    # ----------------------------------------------------------
+                    rerank_docs = [c["metadata"].get("text", "") for c in fused]
+                    with _timer("rerank", timings):
+                        rerank_resp = await self.cohere_client.rerank(
+                            model="rerank-multilingual-v3.0",
+                            query=query,
+                            documents=rerank_docs,
+                            top_n=self.top_k_final,
+                        )
+
+                    # ----------------------------------------------------------
+                    # Step G — Filter by minimum rerank score
+                    # ----------------------------------------------------------
+                    surviving = [
+                        r for r in rerank_resp.results
+                        if r.relevance_score >= self.min_score
+                    ]
+                    num_after_rerank = len(surviving)
+                    logger.info(
+                        "After rerank + score filter (min=%.2f): %d result(s)",
+                        self.min_score,
+                        len(surviving),
+                    )
+
+                    # ----------------------------------------------------------
+                    # Step H — Convert to LangChain Documents
+                    # ----------------------------------------------------------
+                    for r in surviving:
+                        candidate = fused[r.index]
+                        results.append(
+                            Document(
+                                page_content=candidate["metadata"].get("text", ""),
+                                metadata={
+                                    **candidate["metadata"],
+                                    "rerank_score": r.relevance_score,
+                                },
+                            )
+                        )
+
+            # "total" is now finalized — log full per-stage breakdown
             elapsed_ms = int((time.perf_counter() - t_start) * 1000)
             logger.info(
                 "Retrieval complete | final=%d chunk(s) | latency=%dms",
                 len(results),
                 elapsed_ms,
             )
+            logger.info(
+                "RAG timings (ms): %s | candidates fused=%d, after rerank=%d",
+                timings,
+                num_fused,
+                num_after_rerank,
+            )
+            if results:
+                results[0].metadata["_rag_timings"] = timings
+                results[0].metadata["_rag_query"] = query[:120]
             return results
 
         except Exception:

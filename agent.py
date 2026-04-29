@@ -17,6 +17,7 @@ Arabic-speaking callers without any manual language selection.
 import asyncio
 import logging
 import os
+from collections import deque
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -50,7 +51,7 @@ from livekit.plugins import elevenlabs        # text-to-speech
 from livekit.plugins import noise_cancellation  # removes background noise before STT
 from livekit.plugins import openai as lk_openai # LLM reasoning (aliased to avoid shadowing stdlib)
 from livekit.plugins import silero            # voice activity detection (knows when caller stops speaking)
-from rag.tool import search_knowledge_base    # hybrid RAG tool exposed to the LLM
+from rag.tool import get_recent_rag_timings, search_knowledge_base  # RAG tool + timing drain
 
 # ---------------------------------------------------------------------------
 # Bootstrap: load .env file first so every os.getenv() call below works
@@ -177,6 +178,12 @@ not announce that you are searching — just use the tool, then answer naturally
 what it returns. If the tool returns nothing useful, say honestly that you don't have
 that information and offer to take a message.
 """
+
+# ---------------------------------------------------------------------------
+# Per-turn latency ring buffer — last 50 turns, readable by any code in this
+# process (e.g. a future admin endpoint or test harness).
+# ---------------------------------------------------------------------------
+_turn_metrics: deque = deque(maxlen=50)
 
 # ---------------------------------------------------------------------------
 # VoiceAgent — subclass of Agent
@@ -447,13 +454,83 @@ async def entrypoint(ctx: JobContext) -> None:
     # the whole call so we can report totals at session end.
     # The "metrics_collected" event fires after every LLM/STT/TTS turn;
     # log_metrics writes a structured line to the logger for live monitoring.
+    #
+    # We also capture STT, LLM, and TTS timings per turn and publish them
+    # to the room so the Streamlit UI can show a live latency table.
+    # user_perceived_ms is the number that actually matters — total time
+    # from when the caller stops talking to when they hear the first
+    # response audio.
     # ------------------------------------------------------------------
     usage_collector = metrics.UsageCollector()
 
+    from livekit.agents.metrics import (
+        EOUMetrics, LLMMetrics, STTMetrics, TTSMetrics,
+    )
+
+    _current_turn: dict = {}
+
     @session.on("metrics_collected")
-    def on_metrics_collected(ev: MetricsCollectedEvent) -> None:
+    def _on_metrics(ev: MetricsCollectedEvent) -> None:
         metrics.log_metrics(ev.metrics)
         usage_collector.collect(ev.metrics)
+
+        m = ev.metrics
+        if isinstance(m, EOUMetrics):
+            _current_turn["eou_delay_ms"]         = round(m.end_of_utterance_delay * 1000, 1)
+            _current_turn["transcription_delay_ms"] = round(m.transcription_delay * 1000, 1)
+        elif isinstance(m, LLMMetrics):
+            _current_turn["llm_ttft_ms"]          = round(m.ttft * 1000, 1)
+            _current_turn["llm_total_ms"]         = round(m.duration * 1000, 1)
+            _current_turn["llm_prompt_tokens"]    = m.prompt_tokens
+            _current_turn["llm_completion_tokens"] = m.completion_tokens
+        elif isinstance(m, TTSMetrics):
+            _current_turn["tts_ttfb_ms"]          = round(m.ttfb * 1000, 1)
+            _current_turn["tts_total_ms"]         = round(m.duration * 1000, 1)
+        elif isinstance(m, STTMetrics):
+            _current_turn["stt_audio_seconds"]    = round(m.audio_duration, 2)
+
+        # When we have a complete turn (both LLM and TTS have fired), snapshot
+        # and publish to the room data channel for the Streamlit UI.
+        if "tts_ttfb_ms" in _current_turn and "llm_ttft_ms" in _current_turn:
+            snapshot = dict(_current_turn)
+            snapshot["timestamp"] = datetime.now(timezone.utc).isoformat()
+            snapshot["user_perceived_ms"] = round(
+                snapshot.get("eou_delay_ms", 0)
+                + snapshot.get("llm_ttft_ms", 0)
+                + snapshot.get("tts_ttfb_ms", 0),
+                1,
+            )
+            _turn_metrics.append(snapshot)
+
+            async def _pub_metrics(snap: dict = snapshot) -> None:
+                try:
+                    import json as _j
+                    await ctx.room.local_participant.publish_data(
+                        _j.dumps({"type": "metrics", **snap}).encode("utf-8"),
+                        reliable=True,
+                        topic="metrics",
+                    )
+                except Exception as exc:
+                    logger.debug("Failed to publish metrics: %s", exc)
+
+            asyncio.ensure_future(_pub_metrics())
+
+            # Drain any RAG timings that accumulated during this turn's tool calls
+            # and publish each one to the room so the Streamlit UI can display them.
+            for rag_record in get_recent_rag_timings():
+                async def _pub_rag(rec: dict = rag_record) -> None:
+                    try:
+                        import json as _j
+                        await ctx.room.local_participant.publish_data(
+                            _j.dumps(rec).encode("utf-8"),
+                            reliable=True,
+                            topic="metrics",
+                        )
+                    except Exception as exc:
+                        logger.debug("Failed to publish rag_metrics: %s", exc)
+                asyncio.ensure_future(_pub_rag())
+
+            _current_turn.clear()
 
     # ------------------------------------------------------------------
     # 7. Shutdown callback — post-call logging

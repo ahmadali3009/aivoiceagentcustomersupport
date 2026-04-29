@@ -5,6 +5,7 @@ Make sure agent.py is also running in a separate terminal: python agent.py dev
 """
 
 import asyncio
+import io
 import json
 import os
 import queue
@@ -16,6 +17,7 @@ import uuid
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import sounddevice as sd
 import streamlit as st
 from dotenv import load_dotenv
@@ -37,8 +39,16 @@ NUM_CHANNELS   = 1
 SAMPLES_PER_CH = 960   # 20 ms frames at 48 kHz
 
 DATA_DIR      = Path("data")
-KB_STATE_FILE = Path(".kb_state.json")   # persists kb_ready across restarts
+KB_STATE_FILE = Path(".kb_state.json")
 DATA_DIR.mkdir(exist_ok=True)
+
+# Latency targets (ms) — used in the targets reference table
+_TARGETS = {
+    "eou_delay_ms":      500,
+    "llm_ttft_ms":       500,
+    "tts_ttfb_ms":       300,
+    "user_perceived_ms": 1500,
+}
 
 
 def _load_kb_state() -> tuple[bool, dict | None]:
@@ -63,28 +73,27 @@ def _clear_kb_state() -> None:
 
 # ── session state bootstrap ───────────────────────────────────────────────────
 def _init_state():
-    # Restore kb_ready from disk so the user doesn't re-upload after a restart.
     if "kb_ready" not in st.session_state:
         kb_ready, kb_summary = _load_kb_state()
         st.session_state["kb_ready"]   = kb_ready
         st.session_state["kb_summary"] = kb_summary
 
     defaults = {
-        # knowledge base (kb_ready / kb_summary already handled above)
         "kb_ready":              False,
         "kb_summary":            None,
         "ingestion_in_progress": False,
         "confirm_reingest":      False,
-        # call
         "mic_level":             0.0,
-        "mic_history":           [],     # rolling RMS history for chart (last 30 readings)
-        "last_recording":        None,   # raw frames from last loopback test
-        "selected_device":       None,   # sounddevice index; None = system default
+        "mic_history":           [],
+        "last_recording":        None,
+        "selected_device":       None,
         "call_active":           False,
         "agent_state":           "idle",
-        "pipeline_log":          [],     # timestamped debug events from agent
+        "pipeline_log":          [],
         "room_name":             "",
         "transcript":            [],
+        "metrics_log":           [],     # list of per-turn metric dicts from agent
+        "rag_metrics_log":       [],     # list of per-RAG-call timing dicts from agent
         "events":                [],
         "msg_queue":             queue.Queue(),
         "stop_event":            None,
@@ -106,7 +115,6 @@ def _log_event(msg: str):
 
 
 def _input_devices() -> list[tuple[int, str]]:
-    """Return (index, label) for every sounddevice input device."""
     devices = []
     for i, d in enumerate(sd.query_devices()):
         if d["max_input_channels"] > 0:
@@ -115,7 +123,6 @@ def _input_devices() -> list[tuple[int, str]]:
 
 
 def _test_mic(duration: float = 1.5, device: int | None = None) -> tuple[float, float, np.ndarray]:
-    """Record for `duration` seconds. Returns (rms, peak, raw_frames)."""
     frames = sd.rec(
         int(duration * SAMPLE_RATE),
         samplerate=SAMPLE_RATE,
@@ -131,7 +138,6 @@ def _test_mic(duration: float = 1.5, device: int | None = None) -> tuple[float, 
 
 
 def _rms_chunks(frames: np.ndarray, chunk_ms: int = 50) -> list[float]:
-    """Split recording into chunks and return RMS per chunk (0-1), for waveform display."""
     chunk_size = int(SAMPLE_RATE * chunk_ms / 1000)
     arr = frames.astype(np.float32).flatten()
     out = []
@@ -143,13 +149,11 @@ def _rms_chunks(frames: np.ndarray, chunk_ms: int = 50) -> list[float]:
 
 
 def _play_back(frames: np.ndarray, device: int | None = None) -> None:
-    """Play a recorded numpy int16 array through the output device."""
     sd.play(frames, samplerate=SAMPLE_RATE, device=device)
     sd.wait()
 
 
 def _data_files() -> list[tuple[str, int]]:
-    """Return (filename, size_bytes) for every file currently in DATA_DIR."""
     result = []
     for p in sorted(DATA_DIR.iterdir()):
         if p.is_file() and p.name != ".gitkeep":
@@ -195,7 +199,6 @@ async def dispatch_agent(room_name: str, msg_q: queue.Queue):
 
 def _run_livekit(room_name: str, token: str, msg_q: queue.Queue,
                  stop_evt: threading.Event, device: int | None):
-    """Daemon thread that owns its own asyncio event loop for the LiveKit session."""
     asyncio.run(_livekit_main(room_name, token, msg_q, stop_evt, device))
 
 
@@ -203,12 +206,11 @@ async def _livekit_main(room_name: str, token: str, msg_q: queue.Queue,
                         stop_evt: threading.Event, device: int | None):
     room = rtc.Room()
 
-    # ── audio source (mic → LiveKit) ──────────────────────────────────────────
     audio_source = rtc.AudioSource(SAMPLE_RATE, NUM_CHANNELS)
     local_track  = rtc.LocalAudioTrack.create_audio_track("mic", audio_source)
 
     _mic_frame_counter = 0
-    _loop = asyncio.get_running_loop()  # capture here, while we're on the event loop thread
+    _loop = asyncio.get_running_loop()
 
     def mic_callback(indata, frames, time_info, status):
         nonlocal _mic_frame_counter
@@ -224,13 +226,11 @@ async def _livekit_main(room_name: str, token: str, msg_q: queue.Queue,
             audio_source.capture_frame(frame),
             _loop,
         )
-        # Send mic level every 10 frames (~200 ms) so the UI can show a live bar.
         _mic_frame_counter += 1
         if _mic_frame_counter % 10 == 0:
             rms = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2))) / 32768.0
             msg_q.put({"_mic_level": min(rms * 8, 1.0)})
 
-    # ── remote audio track handler (LiveKit → speaker) ────────────────────────
     speaker_stream: rtc.AudioStream | None = None
     speaker_out:    sd.OutputStream | None = None
 
@@ -258,13 +258,19 @@ async def _livekit_main(room_name: str, token: str, msg_q: queue.Queue,
     def on_data(data_packet):
         try:
             payload = json.loads(data_packet.data.decode("utf-8"))
-            topic   = getattr(data_packet, "topic", "")
-            if topic == "debug" or "node" in payload:
-                msg_q.put({"_debug": payload})
-            elif "role" in payload and "text" in payload:
-                msg_q.put({"transcript": payload})
         except Exception:
-            pass
+            return
+
+        topic = getattr(data_packet, "topic", "")
+
+        if payload.get("type") == "rag_metrics":
+            msg_q.put({"_rag_metrics": payload})
+        elif payload.get("type") == "metrics":
+            msg_q.put({"_metrics": payload})
+        elif topic == "debug" or "node" in payload:
+            msg_q.put({"_debug": payload})
+        elif payload.get("role") in ("user", "assistant"):
+            msg_q.put({"transcript": payload})
 
     @room.on("participant_connected")
     def on_participant_connected(participant):
@@ -363,7 +369,6 @@ with btn_col:
     )
 
 def _run_ingestion(files, replace: bool) -> None:
-    """Save uploaded files then run ingestion with a live progress bar."""
     for uf in files:
         (DATA_DIR / uf.name).write_bytes(uf.getbuffer())
 
@@ -404,11 +409,8 @@ def _run_ingestion(files, replace: bool) -> None:
 
 if process_clicked:
     if not uploaded_files and _data_dir_empty():
-        st.error(
-            "Please upload at least one document or place files in the data/ folder."
-        )
+        st.error("Please upload at least one document or place files in the data/ folder.")
     elif st.session_state.call_active:
-        # Gate: warn the user before re-ingesting while a call is live.
         st.session_state.confirm_reingest = True
         st.rerun()
     else:
@@ -429,7 +431,6 @@ if st.session_state.confirm_reingest:
             st.session_state.confirm_reingest = False
             st.rerun()
 
-# Knowledge base status banner
 if st.session_state.kb_ready and st.session_state.kb_summary:
     s = st.session_state.kb_summary
     st.info(
@@ -437,15 +438,13 @@ if st.session_state.kb_ready and st.session_state.kb_summary:
         f"{s['docs_loaded']} document(s). You can now start a call."
     )
 
-# Documents currently in the data folder
 with st.expander("Documents currently in the knowledge base", expanded=False):
     files = _data_files()
     if not files:
         st.write("No documents found in data/")
     else:
         for fname, fsize in files:
-            kb = fsize / 1024
-            st.text(f"  {fname}  ({kb:.1f} KB)")
+            st.text(f"  {fname}  ({fsize / 1024:.1f} KB)")
 
 st.divider()
 
@@ -462,7 +461,6 @@ if not st.session_state.kb_ready:
 left_col, right_col = st.columns([1, 2])
 
 with left_col:
-    # ── Mic device selector ───────────────────────────────────────────────────
     input_devs = _input_devices()
     dev_labels = ["System default"] + [label for _, label in input_devs]
     dev_index  = st.selectbox(
@@ -472,11 +470,9 @@ with left_col:
         index=0,
         help="If your voice isn't being captured, try a different device here.",
     )
-    # Map selection back to a sounddevice device index (None = default)
     selected_device = None if dev_index == 0 else input_devs[dev_index - 1][0]
     st.session_state.selected_device = selected_device
 
-    # ── Mic test buttons ──────────────────────────────────────────────────────
     t1, t2 = st.columns(2)
     with t1:
         if st.button("🎤 Test Mic", use_container_width=True,
@@ -484,7 +480,7 @@ with left_col:
             with st.spinner("Recording 2 s… speak now"):
                 try:
                     rms, peak, raw = _test_mic(duration=2.0, device=selected_device)
-                    st.session_state.mic_level     = min(rms * 8, 1.0)
+                    st.session_state.mic_level      = min(rms * 8, 1.0)
                     st.session_state.last_recording = raw
                     if peak < 0.01:
                         st.warning("No audio detected. Try a different device or check Windows mic privacy settings.")
@@ -505,21 +501,18 @@ with left_col:
                 except Exception as exc:
                     st.error(f"Playback failed: {exc}")
 
-    # ── Mic level bar + waveform ──────────────────────────────────────────────
     st.markdown("**Live mic level**")
     st.progress(
         float(st.session_state.mic_level),
         text="silent" if st.session_state.mic_level < 0.02 else "capturing audio",
     )
 
-    # Show waveform of last recording to make capture visible
     if st.session_state.last_recording is not None:
         chunks = _rms_chunks(st.session_state.last_recording, chunk_ms=50)
         if chunks:
             st.markdown("**Last recording waveform** (RMS per 50 ms)")
             st.bar_chart({"level": chunks}, height=80, use_container_width=True)
 
-    # Show rolling level chart during a call
     if st.session_state.call_active and st.session_state.mic_history:
         st.markdown("**Live input (rolling)**")
         st.line_chart({"mic": st.session_state.mic_history}, height=80,
@@ -547,7 +540,9 @@ with left_col:
                 st.session_state.transcript   = []
                 st.session_state.events       = []
                 st.session_state.pipeline_log = []
-                st.session_state.agent_state  = "idle"
+                st.session_state.metrics_log     = []
+                st.session_state.rag_metrics_log = []
+                st.session_state.agent_state     = "idle"
                 st.session_state.room_name    = room_name
                 st.session_state.stop_event   = stop_evt
                 st.session_state.status       = "connecting…"
@@ -591,11 +586,9 @@ with left_col:
 # SECTION 3 — Pipeline debug + live transcript
 # ═════════════════════════════════════════════════════════════════════════════
 with right_col:
-    # ── Pipeline status (always visible during a call) ────────────────────────
     if st.session_state.call_active:
         st.subheader("🔬 Pipeline debug")
 
-        # Agent state badge
         state = st.session_state.agent_state
         badge = {
             "listening": "🟢 **Listening** — waiting for you to speak",
@@ -605,7 +598,6 @@ with right_col:
         }.get(state, f"⚪ **{state}**")
         st.markdown(badge)
 
-        # Pipeline event log — most recent first
         if st.session_state.pipeline_log:
             with st.expander("Pipeline event log (newest first)", expanded=True):
                 for entry in reversed(st.session_state.pipeline_log):
@@ -625,6 +617,12 @@ with right_col:
                 item = q.get_nowait()
                 if "transcript" in item:
                     st.session_state.transcript.append(item["transcript"])
+                elif "_rag_metrics" in item:
+                    st.session_state.rag_metrics_log.append(item["_rag_metrics"])
+                    st.session_state.rag_metrics_log = st.session_state.rag_metrics_log[-50:]
+                elif "_metrics" in item:
+                    st.session_state.metrics_log.append(item["_metrics"])
+                    st.session_state.metrics_log = st.session_state.metrics_log[-50:]
                 elif "_mic_level" in item:
                     st.session_state.mic_level = item["_mic_level"]
                     st.session_state.mic_history.append(item["_mic_level"])
@@ -654,6 +652,170 @@ with right_col:
                 avatar = "🧑" if role == "user" else "🤖"
                 with st.chat_message(role, avatar=avatar):
                     st.write(text)
+
+# ═════════════════════════════════════════════════════════════════════════════
+# SECTION 4 — Latency Dashboard
+# ═════════════════════════════════════════════════════════════════════════════
+if st.session_state.metrics_log:
+    st.divider()
+    st.header("📊 Latency Dashboard")
+
+    log = st.session_state.metrics_log
+    latest = log[-1]
+    prev   = log[-2] if len(log) >= 2 else None
+
+    def _delta(key: str) -> float | None:
+        if prev is None:
+            return None
+        return round(latest.get(key, 0) - prev.get(key, 0), 1)
+
+    # ── Big metric cards ──────────────────────────────────────────────────────
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.metric(
+            "End-to-end (user-perceived)",
+            f"{latest.get('user_perceived_ms', '—')} ms",
+            delta=_delta("user_perceived_ms"),
+            delta_color="inverse",
+            help="Time from end of your speech to first audio out. Sum of EOU + LLM TTFT + TTS TTFB.",
+        )
+    with c2:
+        st.metric(
+            "STT end-of-utterance",
+            f"{latest.get('eou_delay_ms', '—')} ms",
+            delta=_delta("eou_delay_ms"),
+            delta_color="inverse",
+            help="Delay between when you stopped talking and when the agent committed the transcript.",
+        )
+    with c3:
+        st.metric(
+            "LLM first token",
+            f"{latest.get('llm_ttft_ms', '—')} ms",
+            delta=_delta("llm_ttft_ms"),
+            delta_color="inverse",
+            help="Time from sending the prompt to receiving the first token from the LLM.",
+        )
+    with c4:
+        st.metric(
+            "TTS first audio",
+            f"{latest.get('tts_ttfb_ms', '—')} ms",
+            delta=_delta("tts_ttfb_ms"),
+            delta_color="inverse",
+            help="Time from sending text to TTS to receiving the first audio chunk.",
+        )
+
+    # ── Turn history table ────────────────────────────────────────────────────
+    _TABLE_COLS = [
+        "timestamp", "user_perceived_ms", "eou_delay_ms",
+        "llm_ttft_ms", "tts_ttfb_ms", "llm_total_ms", "tts_total_ms",
+        "llm_prompt_tokens", "llm_completion_tokens",
+    ]
+
+    df = pd.DataFrame(log[-20:])
+    for col in _TABLE_COLS:
+        if col not in df.columns:
+            df[col] = None
+    df = df[[c for c in _TABLE_COLS if c in df.columns]]
+
+    if "timestamp" in df.columns:
+        df["timestamp"] = pd.to_datetime(df["timestamp"]).dt.strftime("%H:%M:%S")
+
+    with st.expander("Turn history (last 20)", expanded=True):
+        st.dataframe(df, use_container_width=True, hide_index=True)
+
+    # ── Trend chart ───────────────────────────────────────────────────────────
+    chart_data = pd.DataFrame(log)[["user_perceived_ms"]].rename(
+        columns={"user_perceived_ms": "end-to-end (ms)"}
+    )
+    st.markdown("**End-to-end latency trend**")
+    st.line_chart(chart_data, use_container_width=True, height=180)
+
+    # ── Targets reference table ───────────────────────────────────────────────
+    st.markdown("**Latency targets**")
+
+    _STAGE_LABELS = {
+        "eou_delay_ms":      "STT end-of-utterance",
+        "llm_ttft_ms":       "LLM first token",
+        "tts_ttfb_ms":       "TTS first audio",
+        "user_perceived_ms": "End-to-end",
+    }
+
+    def _color_avg(avg: float, target: float) -> str:
+        if avg <= target:
+            return "🟢"
+        elif avg <= target * 1.5:
+            return "🟡"
+        else:
+            return "🔴"
+
+    df_all = pd.DataFrame(log)
+    targets_rows = []
+    for key, label in _STAGE_LABELS.items():
+        target = _TARGETS[key]
+        if key in df_all.columns and df_all[key].notna().any():
+            avg = round(df_all[key].dropna().mean(), 1)
+            icon = _color_avg(avg, target)
+            avg_str = f"{icon} {avg} ms"
+        else:
+            avg_str = "— (no data)"
+        targets_rows.append({
+            "Stage":       label,
+            "Target":      f"< {target} ms",
+            "Current avg": avg_str,
+        })
+
+    st.table(pd.DataFrame(targets_rows))
+
+    # ── RAG Pipeline Breakdown ────────────────────────────────────────────────
+    if st.session_state.rag_metrics_log:
+        st.markdown("---")
+        st.subheader("🔍 RAG Pipeline Breakdown")
+
+        latest_rag = st.session_state.rag_metrics_log[-1]
+        q_preview  = (latest_rag.get("query", "") or "")[:60]
+        total_ms   = latest_rag.get("total", latest_rag.get("tool_total_ms", "—"))
+        st.caption(f"Last RAG call: query='{q_preview}' → total {total_ms} ms")
+
+        _RAG_STAGES = ["dense_embed", "sparse_embed", "pinecone", "rrf", "rerank", "total"]
+        stage_data = {
+            stage: latest_rag.get(stage)
+            for stage in _RAG_STAGES
+            if latest_rag.get(stage) is not None
+        }
+
+        if stage_data:
+            st.bar_chart(
+                pd.DataFrame({"ms": stage_data}),
+                use_container_width=True,
+                height=220,
+            )
+
+        rag_total = latest_rag.get("total")
+        if rag_total is not None:
+            if rag_total <= 400:
+                st.success(f"RAG total {rag_total} ms — within the <400 ms target.")
+            else:
+                st.warning(
+                    f"RAG total {rag_total} ms — above the 400 ms target. "
+                    "[Tuning suggestions](#rag-tuning-tips)"
+                )
+        st.markdown(
+            "<a name='rag-tuning-tips'></a>"
+            "**Tuning tips:** slow `dense_embed` → cache embeddings or switch to a smaller model; "
+            "slow `pinecone` → reduce `top_k_retrieval`; slow `rerank` → reduce `top_k_retrieval` "
+            "or switch to `rerank-english-v3.0` for English-only traffic.",
+            unsafe_allow_html=True,
+        )
+
+    # ── CSV download ──────────────────────────────────────────────────────────
+    csv_buf = io.StringIO()
+    pd.DataFrame(log).to_csv(csv_buf, index=False)
+    st.download_button(
+        label="Download metrics CSV",
+        data=csv_buf.getvalue().encode("utf-8"),
+        file_name=f"rag_metrics_{time.strftime('%Y%m%d_%H%M%S')}.csv",
+        mime="text/csv",
+    )
 
 # ── auto-refresh while call is active ────────────────────────────────────────
 if st.session_state.call_active:
