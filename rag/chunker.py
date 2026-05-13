@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 
+import tiktoken
 from langchain_core.documents import Document
 from langchain_experimental.text_splitter import SemanticChunker
 from langchain_openai import OpenAIEmbeddings
@@ -20,12 +21,30 @@ logger = logging.getLogger(__name__)
 # File extensions we support.
 _SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".md", ".txt"}
 
-# Any semantic chunk larger than this gets split again by the safety-net splitter.
-_OVERSIZE_THRESHOLD = 2000
+# All chunk thresholds are now measured in TOKENS, not characters. Arabic text
+# uses 2–4 BPE tokens per character on OpenAI's tokenizer (vs ~0.25 for English),
+# so a character-based 1500-char limit silently produced 4000+ token chunks for
+# Arabic — bloating both ingest cost and per-turn prompt size at retrieval time.
+# Token-based thresholds keep chunk size predictable across languages.
+_OVERSIZE_THRESHOLD_TOKENS = int(os.getenv("RAG_CHUNK_OVERSIZE_TOKENS", "500"))
+_SAFETY_CHUNK_SIZE_TOKENS = int(os.getenv("RAG_CHUNK_SIZE_TOKENS", "400"))
+_SAFETY_CHUNK_OVERLAP_TOKENS = int(os.getenv("RAG_CHUNK_OVERLAP_TOKENS", "50"))
 
-# Safety-net splitter parameters — used only on oversized chunks.
-_SAFETY_CHUNK_SIZE = 1500
-_SAFETY_CHUNK_OVERLAP = 100
+# Tokenizer matching the embedding model. cl100k_base covers text-embedding-3-*
+# and the gpt-4o family — same encoding as the agent's LLM, so chunk-token
+# accounting at ingest matches prompt-token accounting at retrieval time.
+_TOKEN_ENCODING = "cl100k_base"
+
+
+def _token_length(text: str) -> int:
+    """Token count using the same encoding as the embedding + LLM models."""
+    try:
+        enc = tiktoken.get_encoding(_TOKEN_ENCODING)
+    except Exception:
+        # Tokenizer load failure → fall back to a coarse char/4 estimate so
+        # ingest never crashes on a missing encoding file.
+        return max(1, len(text) // 4)
+    return len(enc.encode(text))
 
 
 def _read_file(path: Path) -> str:
@@ -63,7 +82,7 @@ def load_documents(data_dir: str) -> list[Document]:
 
     Supported formats: PDF, DOCX, Markdown, plain text.
     Each Document's metadata["source"] is set to the path relative to data_dir
-    so chunk provenance is human-readable in Pinecone metadata.
+    so chunk provenance is human-readable in ChromaDB metadata.
 
     Args:
         data_dir: Path to the directory containing source documents.
@@ -150,21 +169,25 @@ def semantic_chunk(documents: list[Document]) -> list[Document]:
         model=os.getenv("EMBEDDING_MODEL", "text-embedding-3-large"),
     )
 
-    # breakpoint_threshold_type="percentile" + amount=95 means: find all
-    # inter-sentence similarity drops, take the 95th percentile as the
-    # split threshold. Higher values = fewer, larger chunks. Lower values =
-    # more, smaller chunks. 95 works well for dense medical/clinical text.
+    # breakpoint_threshold_type="percentile" + amount controls split density:
+    # higher = fewer/larger chunks, lower = more/smaller chunks. 95 works for
+    # long-form clinical text; for short FAQ-style PDFs (a few KB total)
+    # lower this via RAG_SEMANTIC_BREAKPOINT to force more granular chunks.
+    breakpoint_amount = float(os.getenv("RAG_SEMANTIC_BREAKPOINT", "95"))
     chunker = SemanticChunker(
         embeddings=embeddings,
         breakpoint_threshold_type="percentile",
-        breakpoint_threshold_amount=95,
+        breakpoint_threshold_amount=breakpoint_amount,
     )
 
     # Safety-net splitter applied only to chunks that came out oversized.
-    # chunk_overlap=100 preserves context across the hard split boundary.
+    # length_function=_token_length makes chunk_size + chunk_overlap measured
+    # in BPE tokens (matching the embedding + LLM tokenizer) instead of raw
+    # characters — essential for Arabic, where 1 char ≈ 2–4 tokens.
     safety_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=_SAFETY_CHUNK_SIZE,
-        chunk_overlap=_SAFETY_CHUNK_OVERLAP,
+        chunk_size=_SAFETY_CHUNK_SIZE_TOKENS,
+        chunk_overlap=_SAFETY_CHUNK_OVERLAP_TOKENS,
+        length_function=_token_length,
     )
 
     all_chunks: list[Document] = []
@@ -187,10 +210,13 @@ def semantic_chunk(documents: list[Document]) -> list[Document]:
             # Safety net: re-split any chunk that is still too large.
             # This can happen when the semantic chunker cannot find a good
             # split point (e.g. a single dense paragraph with no variation
-            # in embedding similarity between sentences).
-            if len(chunk.page_content) > _OVERSIZE_THRESHOLD:
+            # in embedding similarity between sentences). Measured in tokens
+            # so the threshold is meaningful regardless of language.
+            chunk_tokens = _token_length(chunk.page_content)
+            if chunk_tokens > _OVERSIZE_THRESHOLD_TOKENS:
                 logger.debug(
-                    "Oversized chunk (%d chars) in %s — applying safety splitter",
+                    "Oversized chunk (%d tokens, %d chars) in %s — applying safety splitter",
+                    chunk_tokens,
                     len(chunk.page_content),
                     source,
                 )

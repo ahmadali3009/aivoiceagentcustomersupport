@@ -1,1 +1,1 @@
-{"docs_loaded": 1, "chunks_created": 24, "embedding_tokens": 6842, "elapsed_seconds": 28.5, "dense_index": "biohealth-dense", "sparse_index": "biohealth-sparse"}
+{"docs_loaded": 1, "chunks_created": 15, "embedding_tokens": 1051, "elapsed_seconds": 7.5, "collection": "biohealth"}

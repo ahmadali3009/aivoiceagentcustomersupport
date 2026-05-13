@@ -91,6 +91,7 @@ def _init_state():
         "agent_state":           "idle",
         "pipeline_log":          [],
         "room_name":             "",
+        "caller_language":       "en",
         "transcript":            [],
         "metrics_log":           [],     # list of per-turn metric dicts from agent
         "rag_metrics_log":       [],     # list of per-RAG-call timing dicts from agent
@@ -181,16 +182,22 @@ def generate_access_token(room_name: str) -> str:
     )
 
 
-async def dispatch_agent(room_name: str, msg_q: queue.Queue):
+async def dispatch_agent(room_name: str, msg_q: queue.Queue, caller_language: str = "en"):
+    """Dispatch the agent to the given room, telling it which language the
+    caller selected on the UI. The agent reads this from ctx.job.metadata
+    in entrypoint() and configures Deepgram STT for that language.
+    """
+    metadata_payload = json.dumps({"caller_language": caller_language})
     lk_api = api.LiveKitAPI(LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET)
     try:
         await lk_api.agent_dispatch.create_dispatch(
             api.CreateAgentDispatchRequest(
                 agent_name=AGENT_NAME,
                 room=room_name,
+                metadata=metadata_payload,
             )
         )
-        msg_q.put({"_event": f"agent dispatched to {room_name}"})
+        msg_q.put({"_event": f"agent dispatched to {room_name} (lang={caller_language})"})
     finally:
         await lk_api.aclose()
 
@@ -198,12 +205,14 @@ async def dispatch_agent(room_name: str, msg_q: queue.Queue):
 # ── background asyncio thread ─────────────────────────────────────────────────
 
 def _run_livekit(room_name: str, token: str, msg_q: queue.Queue,
-                 stop_evt: threading.Event, device: int | None):
-    asyncio.run(_livekit_main(room_name, token, msg_q, stop_evt, device))
+                 stop_evt: threading.Event, device: int | None,
+                 caller_language: str = "en"):
+    asyncio.run(_livekit_main(room_name, token, msg_q, stop_evt, device, caller_language))
 
 
 async def _livekit_main(room_name: str, token: str, msg_q: queue.Queue,
-                        stop_evt: threading.Event, device: int | None):
+                        stop_evt: threading.Event, device: int | None,
+                        caller_language: str = "en"):
     room = rtc.Room()
 
     audio_source = rtc.AudioSource(SAMPLE_RATE, NUM_CHANNELS)
@@ -293,7 +302,7 @@ async def _livekit_main(room_name: str, token: str, msg_q: queue.Queue,
         await room.local_participant.publish_track(local_track, pub_opts)
         msg_q.put({"_event": "mic track published"})
 
-        await dispatch_agent(room_name, msg_q)
+        await dispatch_agent(room_name, msg_q, caller_language=caller_language)
 
         with sd.InputStream(
             samplerate=SAMPLE_RATE,
@@ -520,6 +529,20 @@ with left_col:
 
     st.divider()
 
+    # Language picker — sets the STT model the agent will load for this call.
+    # Must be picked BEFORE Start Call because Deepgram nova-3 attaches to one
+    # acoustic model per WebSocket and cannot switch mid-call.
+    lang_options = {"English": "en", "العربية (Arabic)": "ar"}
+    lang_label = st.radio(
+        "Call language",
+        options=list(lang_options.keys()),
+        index=0 if st.session_state.caller_language == "en" else 1,
+        horizontal=True,
+        disabled=st.session_state.call_active,
+        help="Pick the language you'll speak in. The agent locks to this language for the whole call. Restart a new call to switch.",
+    )
+    st.session_state.caller_language = lang_options[lang_label]
+
     if not st.session_state.call_active:
         if st.button(
             "Start Call",
@@ -534,6 +557,7 @@ with left_col:
                 token     = generate_access_token(room_name)
                 stop_evt  = threading.Event()
                 msg_q     = st.session_state.msg_queue
+                caller_language = st.session_state.caller_language
 
                 while not msg_q.empty():
                     msg_q.get_nowait()
@@ -550,7 +574,7 @@ with left_col:
                 t = threading.Thread(
                     target=_run_livekit,
                     args=(room_name, token, msg_q, stop_evt,
-                          st.session_state.selected_device),
+                          st.session_state.selected_device, caller_language),
                     daemon=True,
                 )
                 t.start()

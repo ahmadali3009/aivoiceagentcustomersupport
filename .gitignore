@@ -10,3 +10,7 @@ venv/
 *.log
 data/*
 !data/.gitkeep
+.claude/
+metrics/
+.pytest_cache/
+
